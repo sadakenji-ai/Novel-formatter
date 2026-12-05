@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>原稿整形ツール</title>
+<style>
+  :root {
+    --bg: #f6f4ef;
+    --panel: #fffdf8;
+    --line: #d8d2c4;
+    --text: #2b2a27;
+    --muted: #7a756a;
+    --accent: #6b4f2a;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Hiragino Mincho ProN", "Yu Mincho", "YuMincho", "Noto Serif JP", serif;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+    font-family: system-ui, sans-serif;
+    font-size: 14px;
+    flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  header label { display: flex; align-items: center; gap: 4px; color: var(--muted); }
+  #status { color: var(--muted); margin-left: auto; }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    padding: 12px 16px 16px;
+    min-height: 0;
+  }
+  .pane { display: flex; flex-direction: column; min-height: 0; }
+  .pane-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-family: system-ui, sans-serif;
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 6px;
+    min-height: 30px;
+  }
+  .pane-head .title { color: var(--text); font-weight: 600; }
+  #stats { font-variant-numeric: tabular-nums; }
+  #stats b { color: var(--accent); font-size: 15px; }
+  textarea {
+    flex: 1;
+    width: 100%;
+    resize: none;
+    padding: 14px 16px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--panel);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 16px;
+    line-height: 1.8;
+    outline: none;
+  }
+  textarea:focus { border-color: var(--accent); }
+  #output { background: #fbfaf6; }
+  button {
+    margin-left: auto;
+    font-family: system-ui, sans-serif;
+    font-size: 13px;
+    padding: 5px 14px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: #fff;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  button:hover { opacity: 0.9; }
+  button.done { background: #3f7a4a; border-color: #3f7a4a; }
+  @media (max-width: 800px) {
+    main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>原稿整形ツール</h1>
+  <label><input type="checkbox" id="optIndentAfterDialogue"> セリフ後の地の文も字下げする</label>
+  <span id="status"></span>
+</header>
+<main>
+  <section class="pane">
+    <div class="pane-head"><span class="title">入力</span><span>空行でパラグラフを区切ります</span></div>
+    <textarea id="input" spellcheck="false" placeholder="ここに本文を貼り付け・入力してください"></textarea>
+  </section>
+  <section class="pane">
+    <div class="pane-head">
+      <span class="title">出力</span>
+      <span id="stats"></span>
+      <button id="copy" type="button">コピー</button>
+    </div>
+    <textarea id="output" readonly spellcheck="false"></textarea>
+  </section>
+</main>
+
+<script>
+(() => {
+  const INDENT = "　";            // 字下げ（全角空白）
+  const COLS = 40, ROWS = 40;          // 40字×40行換算
+  const DELAY = 1000;                  // 無変更で変換するまでの待ち時間(ms)
+  const OPEN = "「『";
+  const CLOSE = "」』";
+  // この文字の直後に来た「は、同じ行内でもセリフの始まりとして改行する
+  const SENTENCE_END = /[。．！？!?」』…‥）)]$/;
+  const STORAGE_KEY = "novel-formatter-input";
+
+  /**
+   * 1パラグラフ（行の配列）を整形し、出力行の配列を返す。
+   * - 「 または 『 で始まるセリフはそれぞれ独立した行にする
+   *   （行頭、または文末記号の直後に現れた括弧をセリフの始まりとみなす）
+   * - セリフの閉じ括弧の後、同じ行に続く文（「〜」と言った。など）はその行に残す
+   * - セリフの後、次の入力行から始まる地の文は新しい行にする
+   * - それ以外の改行は削除して連結する
+   */
+  function formatParagraph(lines, indentAfterDialogue) {
+    const segs = [];   // { text, dialogue }
+    let buf = "";
+    let isDialogue = false;   // 現在のバッファがセリフで始まっているか
+    let depth = 0;            // 括弧の入れ子の深さ
+    let closedDialogue = false; // セリフが閉じた後か
+
+    const flush = () => {
+      if (buf !== "") segs.push({ text: buf, dialogue: isDialogue });
+      buf = "";
+      isDialogue = false;
+      closedDialogue = false;
+    };
+
+    lines.forEach((rawLine, lineIdx) => {
+      const line = rawLine.replace(/^[\s　]+/, "").replace(/[\s　]+$/, "");
+      const chars = Array.from(line);
+      chars.forEach((ch, i) => {
+        const lineHead = i === 0;
+        if (depth === 0 && OPEN.includes(ch)) {
+          const startsDialogue = buf === "" || lineHead || SENTENCE_END.test(buf);
+          if (startsDialogue) {
+            flush();
+            isDialogue = true;
+          }
+          depth = 1;
+          buf += ch;
+          return;
+        }
+        if (depth > 0) {
+          if (OPEN.includes(ch)) depth++;
+          else if (CLOSE.includes(ch)) {
+            depth--;
+            if (depth === 0 && isDialogue) closedDialogue = true;
+          }
+          buf += ch;
+          return;
+        }
+        // 地の文の文字
+        if (lineHead && closedDialogue) flush(); // セリフの後、改行して始まる地の文
+        buf += ch;
+      });
+    });
+    flush();
+
+    return segs.map((s, idx) => {
+      if (s.dialogue) return s.text;
+      if (idx === 0 || indentAfterDialogue) return INDENT + s.text;
+      return s.text;
+    });
+  }
+
+  function convert(text, indentAfterDialogue) {
+    const lines = text.replace(/\r\n?/g, "\n").split("\n");
+    const paragraphs = [];
+    let cur = [];
+    for (const l of lines) {
+      if (/^[\s　]*$/.test(l)) {
+        if (cur.length) { paragraphs.push(cur); cur = []; }
+      } else {
+        cur.push(l);
+      }
+    }
+    if (cur.length) paragraphs.push(cur);
+    return paragraphs.flatMap(p => formatParagraph(p, indentAfterDialogue)).join("\n");
+  }
+
+  // 40字×40行換算（禁則処理は考慮しない概算）
+  function countPages(text) {
+    if (text === "") return { chars: 0, lines: 0, pages: 0 };
+    let chars = 0, lines = 0;
+    for (const l of text.split("\n")) {
+      const n = Array.from(l).length;
+      chars += n;
+      lines += Math.max(1, Math.ceil(n / COLS));
+    }
+    return { chars, lines, pages: lines / ROWS };
+  }
+
+  const $in = document.getElementById("input");
+  const $out = document.getElementById("output");
+  const $stats = document.getElementById("stats");
+  const $status = document.getElementById("status");
+  const $copy = document.getElementById("copy");
+  const $opt = document.getElementById("optIndentAfterDialogue");
+
+  function run() {
+    const result = convert($in.value, $opt.checked);
+    $out.value = result;
+    const s = countPages(result);
+    $stats.innerHTML =
+      `<b>${Math.ceil(s.pages)}</b> 枚（${s.pages.toFixed(2)}枚）` +
+      ` ／ ${s.lines.toLocaleString()} 行 ／ ${s.chars.toLocaleString()} 字`;
+    $status.textContent = "変換済み " + new Date().toLocaleTimeString();
+    try { localStorage.setItem(STORAGE_KEY, $in.value); } catch (e) {}
+  }
+
+  let timer = null;
+  $in.addEventListener("input", () => {
+    clearTimeout(timer);
+    $status.textContent = "入力中…";
+    timer = setTimeout(run, DELAY);
+  });
+  $opt.addEventListener("change", run);
+
+  $copy.addEventListener("click", async () => {
+    const text = $out.value;
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch (e) {
+      $out.select();
+      try { ok = document.execCommand("copy"); } catch (e2) {}
+      window.getSelection().removeAllRanges();
+    }
+    $copy.textContent = ok ? "コピーしました" : "コピー失敗";
+    $copy.classList.toggle("done", ok);
+    setTimeout(() => { $copy.textContent = "コピー"; $copy.classList.remove("done"); }, 1500);
+  });
+
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (saved) $in.value = saved;
+  } catch (e) {}
+  run();
+
+  window.__formatter = { convert, countPages }; // 動作確認用
+})();
+</script>
+</body>
+</html>
