@@ -99,7 +99,7 @@
 </header>
 <main>
   <section class="pane">
-    <div class="pane-head"><span class="title">入力</span><span>空行でパラグラフを区切ります</span></div>
+    <div class="pane-head"><span class="title">入力</span><span>空行でパラグラフを区切ります ／ 半角#で始まる行はコメント</span></div>
     <textarea id="input" spellcheck="false" placeholder="ここに本文を貼り付け・入力してください"></textarea>
   </section>
   <section class="pane">
@@ -184,7 +184,9 @@
   }
 
   function convert(text, indentAfterDialogue) {
-    const lines = text.replace(/\r\n?/g, "\n").split("\n");
+    // 半角 "#" で始まる行はコメントとして取り除く（空行扱いにもしない）
+    const lines = text.replace(/\r\n?/g, "\n").split("\n")
+      .filter(l => !l.startsWith("#"));
     const paragraphs = [];
     let cur = [];
     for (const l of lines) {
