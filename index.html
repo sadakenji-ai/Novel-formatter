@@ -35,6 +35,8 @@
   header h1 { font-size: 16px; margin: 0; font-weight: 600; }
   header label { display: flex; align-items: center; gap: 4px; color: var(--muted); }
   #status { color: var(--muted); margin-left: auto; }
+  #sync { color: var(--accent); }
+  textarea[readonly]#input { opacity: 0.6; }
   main {
     flex: 1;
     display: grid;
@@ -96,6 +98,7 @@
   <h1>原稿整形ツール</h1>
   <label><input type="checkbox" id="optIndentAfterDialogue"> セリフ後の地の文も字下げする</label>
   <span id="status"></span>
+  <span id="sync"></span>
 </header>
 <main>
   <section class="pane">
@@ -219,7 +222,7 @@
   const $copy = document.getElementById("copy");
   const $opt = document.getElementById("optIndentAfterDialogue");
 
-  function run() {
+  function run(doSave = true) {
     const result = convert($in.value, $opt.checked);
     $out.value = result;
     const s = countPages(result);
@@ -228,15 +231,105 @@
       ` ／ ${s.lines.toLocaleString()} 行 ／ ${s.chars.toLocaleString()} 字`;
     $status.textContent = "変換済み " + new Date().toLocaleTimeString();
     try { localStorage.setItem(STORAGE_KEY, $in.value); } catch (e) {}
+    if (doSave) save();
   }
 
   let timer = null;
   $in.addEventListener("input", () => {
     clearTimeout(timer);
     $status.textContent = "入力中…";
-    timer = setTimeout(run, DELAY);
+    timer = setTimeout(() => { timer = null; run(); }, DELAY);
   });
-  $opt.addEventListener("change", run);
+  $opt.addEventListener("change", () => run());
+
+  // ---- 端末間同期（Claude 上の保存機能。使えない環境ではこの端末のみに保存） ----
+  const $sync = document.getElementById("sync");
+  const sync = { ref: null, ready: false, gaveUp: false, saving: false, again: false, lastText: null, lastOpt: null };
+  const setSync = (t) => { $sync.textContent = t; };
+  const now = () => new Date().toLocaleTimeString();
+
+  // 他の端末で保存された内容を入力欄に反映する
+  function applyRemote(data) {
+    const text = typeof data.text === "string" ? data.text : "";
+    const opt = !!data.indentAfterDialogue;
+    sync.lastText = text;
+    sync.lastOpt = opt;
+    if (text === $in.value && opt === $opt.checked) return;
+    const focused = document.activeElement === $in;
+    const pos = $in.selectionStart;
+    $in.value = text;
+    $opt.checked = opt;
+    if (focused) { const p = Math.min(pos, text.length); $in.setSelectionRange(p, p); }
+    run(false);
+  }
+
+  // 変換のたびに呼ばれる。内容が変わっていれば保存する（同時に1件まで）
+  async function save() {
+    if (!sync.ready) return;
+    const text = $in.value, opt = $opt.checked;
+    if (text === sync.lastText && opt === sync.lastOpt) return;
+    if (sync.saving) { sync.again = true; return; }
+    sync.saving = true;
+    setSync("同期中…");
+    try {
+      await sync.ref.set({ text, indentAfterDialogue: opt, updatedAt: Date.now() });
+      sync.lastText = text;
+      sync.lastOpt = opt;
+      setSync("同期済み " + now());
+    } catch (e) {
+      setSync("同期に失敗しました（この端末には保存済み）");
+    }
+    sync.saving = false;
+    if (sync.again) { sync.again = false; save(); }
+  }
+
+  async function initSync() {
+    if (!(window.claude && typeof window.claude.use === "function")) {
+      setSync("この端末のみに保存");
+      return;
+    }
+    // 最新の内容を読み込むまでは編集を止め、古い内容での上書きを防ぐ
+    $in.readOnly = true;
+    setSync("同期中の内容を読み込み中…");
+    const giveUp = (msg) => {
+      if (sync.ready || sync.gaveUp) return;
+      sync.gaveUp = true;
+      $in.readOnly = false;
+      setSync(msg);
+    };
+    const timeout = setTimeout(() => giveUp("同期できません（この端末のみに保存）"), 10000);
+    try {
+      const [db, user] = await Promise.all([window.claude.use("db"), window.claude.use("user")]);
+      if (!db || !user || sync.gaveUp) throw new Error("unavailable");
+      const id = await user.id();
+      if (!id || sync.gaveUp) throw new Error("no user");
+      sync.ref = db.doc("data/users/" + id + "/draft");
+      sync.ref.onSnapshot((snap) => {
+        if (sync.gaveUp) return;
+        if (!sync.ready) {
+          if (snap.metadata && snap.metadata.fromCache) return; // サーバーの答えを待つ
+          clearTimeout(timeout);
+          sync.ready = true;
+          if (snap.exists) applyRemote(snap.data());
+          $in.readOnly = false;
+          setSync("同期済み " + now());
+          if (!snap.exists && $in.value !== "") save(); // 初回はこの端末の内容をアップロード
+          return;
+        }
+        if (timer || sync.saving || !snap.exists) return; // 入力中・保存中は自分の内容を優先
+        const d = snap.data();
+        if (d.text === sync.lastText && !!d.indentAfterDialogue === sync.lastOpt) return;
+        applyRemote(d);
+        setSync("他の端末の変更を反映 " + now());
+      }, () => {
+        if (!sync.ready) giveUp("同期できません（この端末のみに保存）");
+        else setSync("同期が切断されました（この端末には保存されます）");
+      });
+    } catch (e) {
+      clearTimeout(timeout);
+      giveUp("同期できません（この端末のみに保存）");
+    }
+  }
 
   $copy.addEventListener("click", async () => {
     const text = $out.value;
@@ -258,7 +351,8 @@
     const saved = localStorage.getItem(STORAGE_KEY);
     if (saved) $in.value = saved;
   } catch (e) {}
-  run();
+  run(false);
+  initSync();
 
   window.__formatter = { convert, countPages }; // 動作確認用
 })();
