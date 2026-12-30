@@ -190,17 +190,25 @@
     // 半角 "#" で始まる行はコメントとして取り除く（空行扱いにもしない）
     const lines = text.replace(/\r\n?/g, "\n").split("\n")
       .filter(l => !l.startsWith("#"));
-    const paragraphs = [];
+    // 空行1行はパラグラフの区切りのみ。2行以上続く空行は、出力に空行1行を入れる
+    // （先頭と末尾の空行は無視する）
+    const out = [];
     let cur = [];
+    let blanks = 0;
     for (const l of lines) {
       if (/^[\s　]*$/.test(l)) {
-        if (cur.length) { paragraphs.push(cur); cur = []; }
+        if (cur.length) { out.push(...formatParagraph(cur, indentAfterDialogue)); cur = []; }
+        blanks++;
       } else {
+        if (!cur.length) {
+          if (out.length && blanks >= 2) out.push("");
+          blanks = 0;
+        }
         cur.push(l);
       }
     }
-    if (cur.length) paragraphs.push(cur);
-    return paragraphs.flatMap(p => formatParagraph(p, indentAfterDialogue)).join("\n");
+    if (cur.length) out.push(...formatParagraph(cur, indentAfterDialogue));
+    return out.join("\n");
   }
 
   // 40字×40行換算（禁則処理は考慮しない概算）
